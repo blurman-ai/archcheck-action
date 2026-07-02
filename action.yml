@@ -1,0 +1,248 @@
+name: archcheck
+description: >-
+  Run archcheck --diff against a pull request, publish the report to the Step
+  Summary, and optionally keep a sticky PR comment up to date. Gates the job
+  only on gated regressions (new/grown include cycle, new god-header); exits
+  2/3 (config, git, or internal errors) always fail the step.
+author: Sergey Blekher
+
+branding:
+  icon: git-branch
+  color: blue
+
+inputs:
+  version:
+    description: >-
+      archcheck release version to pin (with or without a leading 'v', e.g.
+      '0.1.5' or 'v0.1.5'). Always pin an exact release; never 'latest'.
+    required: false
+    default: "0.1.5"
+  revspec:
+    description: >-
+      Explicit git revspec to hand to 'archcheck --diff' (two-dot form only,
+      e.g. 'origin/main..HEAD' or a single ref such as 'HEAD~1'; three-dot
+      '...' revspecs are rejected by archcheck with exit 2). Leave empty on
+      pull_request/merge_group events to auto-compute
+      'origin/<base>..HEAD' from the event payload, mirroring
+      example_archcheck_pr.yml. Required (non-empty) on any other event.
+    required: false
+    default: ""
+  path:
+    description: Path to the project root to scan, relative to the repository root.
+    required: false
+    default: "."
+  sticky-comment:
+    description: >-
+      Post/update a single sticky PR comment with the Markdown report
+      ('archcheck --diff --format=md'). Identified by a hidden HTML marker so
+      repeated pushes update the same comment instead of spamming new ones.
+      Only applies to the 'pull_request' event (merge_group has no PR to
+      comment on). Requires 'permissions: pull-requests: write' on the
+      calling job.
+    required: false
+    default: "true"
+  fail-on-gate:
+    description: >-
+      When 'true' (default), a gated regression (archcheck exit code 1) fails
+      the step. When 'false', the step always succeeds on exit code 1 — the
+      report is still published and the 'exit-code' output still reports 1,
+      so callers can act on it themselves. Exit codes 2 (config/git error)
+      and 3 (internal error) always fail the step regardless of this input.
+    required: false
+    default: "true"
+
+outputs:
+  exit-code:
+    description: >-
+      The raw exit code returned by 'archcheck --diff' (0 clean, 1 gated
+      regression, 2 config/git error, 3 internal error). Set even when
+      'fail-on-gate' is 'false'.
+    value: ${{ steps.archcheck.outputs.exit-code }}
+  report-path:
+    description: >-
+      Absolute path to the Markdown report file ('archcheck --diff --format=md'
+      output) written by this action, on the runner filesystem.
+    value: ${{ steps.archcheck.outputs.report-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve revspec
+      id: resolve
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        if ! git rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+          echo "::error::archcheck-action: '${{ inputs.path }}' is not inside a git repository (or no checkout happened). Run 'actions/checkout@v4' before this action."
+          exit 2
+        fi
+
+        revspec="${{ inputs.revspec }}"
+        if [ -n "$revspec" ]; then
+          echo "archcheck-action: using explicit revspec '$revspec' (input.revspec)"
+          echo "revspec=$revspec" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # No explicit revspec: auto-compute 'origin/<base>..HEAD' for
+        # pull_request / merge_group events, mirroring example_archcheck_pr.yml.
+        # NOTE on two-dot vs three-dot: archcheck's parseRevspec understands only
+        # 'a..b' (two dots) or a single ref; '...' (three-dot, GitHub's own
+        # "compare" convention) is explicitly rejected with exit 2. Use '..'.
+        base="${{ github.base_ref }}"
+        if [ -z "$base" ]; then
+          base="${{ github.event.merge_group.base_ref }}"
+        fi
+        base="${base#refs/heads/}"
+
+        if [ -z "$base" ]; then
+          echo "::error::archcheck-action: no 'revspec' input was given and the triggering event ('${{ github.event_name }}') is not 'pull_request' or 'merge_group', so a base ref could not be auto-detected. Set the 'revspec' input explicitly (e.g. 'HEAD~1', or 'origin/main..HEAD')."
+          exit 2
+        fi
+
+        # archcheck --diff compares two TREES (git diff --name-only, git worktree
+        # add --detach) — it never walks history or calls merge-base — so a
+        # single depth=1 fetch of the base ref's tip is enough. No need for
+        # 'fetch-depth: 0' on the checkout step; see README "Fetch depth" note.
+        echo "archcheck-action: fetching base ref 'origin/$base' (depth=1, snapshot only)"
+        if ! git fetch --no-tags --depth=1 origin "+refs/heads/$base:refs/remotes/origin/$base"; then
+          echo "::error::archcheck-action: 'git fetch' of base ref '$base' failed. Check that 'actions/checkout@v4' ran before this action and that '$base' is a real branch on 'origin' (the fetch remote configured by actions/checkout). As a heavier fallback, 'fetch-depth: 0' on the checkout step also works — see README."
+          exit 2
+        fi
+
+        echo "revspec=origin/$base..HEAD" >> "$GITHUB_OUTPUT"
+
+    - name: Install archcheck
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        raw_version="${{ inputs.version }}"
+        version="${raw_version#v}"
+        tag="v${version}"
+        # Static asset: no glibc dependency, runs on any Linux kernel >= 3.2
+        # (Astra 1.7, Debian 10, RHEL 8, any ubuntu-*). Same asset-name scheme
+        # as example_archcheck_pr.yml / docs/ci_usage.md.
+        asset="archcheck-${version}-linux-x86_64-static.tar.gz"
+        mkdir -p "$RUNNER_TEMP/archcheck-install"
+        cd "$RUNNER_TEMP/archcheck-install"
+        gh release download "$tag" --repo blurman-ai/archcheck --pattern "$asset" --clobber
+        gh release download "$tag" --repo blurman-ai/archcheck --pattern "$asset.sha256" --clobber
+        sha256sum -c "$asset.sha256"
+        tar -xzf "$asset"
+        sudo install -m 0755 archcheck /usr/local/bin/archcheck
+        archcheck --version
+
+    - name: Run archcheck --diff
+      id: archcheck
+      shell: bash
+      run: |
+        set -uo pipefail
+        mkdir -p "$RUNNER_TEMP/archcheck-report"
+        report_path="$RUNNER_TEMP/archcheck-report/archcheck-diff.md"
+        stderr_path="$RUNNER_TEMP/archcheck-report/archcheck-diff.stderr.txt"
+
+        # Single invocation, Markdown format: feeds both the Step Summary
+        # (GitHub renders GITHUB_STEP_SUMMARY as Markdown natively) and the
+        # sticky PR comment below, so archcheck's git-worktree machinery only
+        # runs once. stdout = report, stderr = diagnostics (see docs/ci_usage.md).
+        archcheck --diff --format=md "${{ steps.resolve.outputs.revspec }}" "${{ inputs.path }}" \
+          > "$report_path" 2> "$stderr_path"
+        exit_code=$?
+
+        echo "exit-code=$exit_code" >> "$GITHUB_OUTPUT"
+        echo "report-path=$report_path" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## archcheck --diff"
+          echo
+          if [ -s "$report_path" ]; then
+            cat "$report_path"
+          else
+            echo "_(no report content on stdout — exit code $exit_code; see diagnostics below)_"
+          fi
+          if [ -s "$stderr_path" ]; then
+            echo
+            echo "<details><summary>archcheck diagnostics (stderr)</summary>"
+            echo
+            echo '```'
+            cat "$stderr_path"
+            echo '```'
+            echo "</details>"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        case "$exit_code" in
+          0)
+            echo "archcheck-action: gate clean (exit 0)"
+            ;;
+          1)
+            echo "::warning::archcheck: gated architectural regression found (exit 1) — new/grown include cycle or new god-header. See the Step Summary for details."
+            ;;
+          2)
+            echo "::error::archcheck: config/git/IO error (exit 2). $(cat "$stderr_path" 2>/dev/null | tr '\n' ' ')"
+            exit 2
+            ;;
+          3)
+            echo "::error::archcheck: internal error (exit 3). $(cat "$stderr_path" 2>/dev/null | tr '\n' ' ') Please file an issue: https://github.com/blurman-ai/archcheck/issues"
+            exit 3
+            ;;
+          *)
+            echo "::error::archcheck: unexpected exit code $exit_code. $(cat "$stderr_path" 2>/dev/null | tr '\n' ' ')"
+            exit "$exit_code"
+            ;;
+        esac
+
+    - name: Post sticky PR comment
+      if: inputs.sticky-comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- archcheck-action:sticky-comment -->';
+          const reportPath = '${{ steps.archcheck.outputs.report-path }}';
+
+          let body;
+          try {
+            body = fs.readFileSync(reportPath, 'utf8');
+          } catch (e) {
+            body = '_archcheck produced no report content — see the job log and Step Summary._';
+          }
+          if (!body.trim()) {
+            body = '_archcheck reported no findings for this diff._';
+          }
+
+          // GitHub issue/PR comments cap out at 65536 characters.
+          const maxLen = 65000;
+          if (body.length > maxLen) {
+            body = body.slice(0, maxLen) + '\n\n*(truncated — see the full report in the Step Summary)*';
+          }
+
+          const commentBody = `${marker}\n${body}`;
+          const { owner, repo } = context.repo;
+          const issue_number = context.payload.pull_request.number;
+
+          const comments = await github.rest.issues.listComments({ owner, repo, issue_number, per_page: 100 });
+          const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: commentBody });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body: commentBody });
+          }
+
+    - name: Enforce gate
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        exit_code="${{ steps.archcheck.outputs.exit-code }}"
+        if [ "$exit_code" = "1" ]; then
+          if [ "${{ inputs.fail-on-gate }}" = "true" ]; then
+            echo "::error::archcheck-action: failing the job — gated regression found and fail-on-gate=true. See the Step Summary for details."
+            exit 1
+          fi
+          echo "archcheck-action: gated regression found, but fail-on-gate=false — not failing the job."
+        fi
