@@ -1,9 +1,5 @@
 name: archcheck
-description: >-
-  Run archcheck --diff against a pull request, publish the report to the Step
-  Summary, and optionally keep a sticky PR comment up to date. Gates the job
-  only on gated regressions (new/grown include cycle, new god-header); exits
-  2/3 (config, git, or internal errors) always fail the step.
+description: Gate PRs on new C++ include cycles and god-headers; full drift report in Step Summary + sticky comment.
 author: Sergey Blekher
 
 branding:
